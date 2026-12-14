@@ -53,6 +53,14 @@
 ;; keeps a declined change pending for the reload that owns its root.
 (defonce ^:private seen (atom {}))
 
+;; The change baseline for a file this registry has no per-file entry for: the
+;; :since the registry was initialized with (the JVM start time when the host
+;; passes it). clj-reload's own :since advances with every pass, including a pass
+;; that never went through this registry, and a file that moved on disk after the
+;; image loaded it (a fast-forward) would vanish from the plan once :since moved
+;; past it. nil until init!/adoption; then the plan falls back to :since.
+(defonce ^:private floor (atom nil))
+
 ;; Canonical paths of the dirs the INITIAL init declared (init!, or the
 ;; classpath dirs an adopted clj-reload came up with). remove-dirs! never
 ;; releases one of these: they are the host's own source, not a plugged-in root.
@@ -147,6 +155,7 @@
   (when-not @initialized?
     (if (seq (:dirs (reload-config)))
       (do (reset! seen {})
+          (reset! floor (:since (reload-state)))
           (record-core-dirs!)
           (reset! initialized? true))
       (init!))))
@@ -178,6 +187,7 @@
    (when-let [since (:since opts)]
      (swap! (state-atom) assoc :since (long since)))
    (reset! seen {})
+   (reset! floor (:since (reload-state)))
    (reset! dir-claims {})
    (record-core-dirs!)
    (reset! initialized? true)
@@ -284,6 +294,12 @@
           (notify! {:type :component-callback :component id :callback :on-reload})
           (when on-reload (on-reload)))))))
 
+(defn- since-floor
+  "The baseline for a loaded file with no per-file entry: the registry's init
+   floor, never later than clj-reload's own :since (`old-since`)."
+  [old-since]
+  (if-let [fl @floor] (min fl old-since) old-since))
+
 (defn scope-plan
   "What a scoped reload of `roots` WOULD do — no effects.
 
@@ -341,7 +357,16 @@
          roots*    (some->> (seq roots) (mapv canonical))
          mtime     (fn [^File f] (.lastModified f))
          all       (tracked-files)
-         baseline  (fn [f] (get @seen f old-since))
+         live-libs @@(clj-var 'clojure.core/*loaded-libs*)
+         ;; A file this registry never loaded has no baseline of its own. When
+         ;; one of its namespaces is live, the image holds a version of it that
+         ;; is at least as old as the floor, so a later mtime is a change even
+         ;; if clj-reload's :since has moved past it. A file the image never
+         ;; required has no version to be stale about: it keeps :since.
+         baseline  (fn [f] (or (get @seen f)
+                               (if (some live-libs (file-namespaces state f))
+                                 (since-floor old-since)
+                                 old-since)))
          in-roots? (if roots*
                      (fn [f] (let [p (canonical f)]
                                (boolean (some #(under-root? % p) roots*))))
@@ -541,7 +566,7 @@
                             (and modified (some loaded namespaces))  (assoc m f modified)
                             (and modified (not-any? live namespaces)) (assoc m f modified)
                             (contains? m f)                          m
-                            :else                                    (assoc m f old-since)))
+                            :else                                    (assoc m f (since-floor old-since))))
                         m
                         (:files state))))))
 
